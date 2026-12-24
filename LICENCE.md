@@ -1,8 +1,8 @@
 # Reciprocal Share-Alike Licence
 
-**Version 1.0 — Discussion Draft**
+**Version 1.0 **
 
-Copyright © [YEAR] [COPYRIGHT HOLDERS]
+Copyright © [2026] [Paul Yang]
 
 ## 1. Definitions
 
