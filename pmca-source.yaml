@@ -1,0 +1,10 @@
+---
+package: org.gianthard.a7iisilentshutter
+name: Silent Shutter
+author: yangwenbo99
+desc: Electronic shutter with optional 14-bit RAW for the A7 II (ILCE-7M2), firmware 4.01 only
+homepage: https://github.com/yangwenbo99/a7ii-silent-shutter
+release:
+  type: github
+  user: yangwenbo99
+  repo: a7ii-silent-shutter
