@@ -49,7 +49,7 @@ static int test_main(int argc, char **argv, char **envp)
         int32_t op;
         int64_t nonce;
         const char *expected;
-    } cases[4] = {
+    } cases[10] = {
         {
             0, (int64_t)0x0123456789abcdefULL,
             "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so status "
@@ -69,6 +69,36 @@ static int test_main(int argc, char **argv, char **envp)
             3, (int64_t)0xa5a5a5a55a5a5a5aULL,
             "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so on14 "
             "/android/mnt/obb/a7iisilentshutter.status a5a5a5a55a5a5a5a"
+        },
+        {
+            4, (int64_t)0x1122334455667788ULL,
+            "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so on12s "
+            "/android/mnt/obb/a7iisilentshutter.status 1122334455667788"
+        },
+        {
+            5, (int64_t)0x8877665544332211ULL,
+            "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so on14s "
+            "/android/mnt/obb/a7iisilentshutter.status 8877665544332211"
+        },
+        {
+            6, (int64_t)0x0f0e0d0c0b0a0908ULL,
+            "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so syson "
+            "/android/mnt/obb/a7iisilentshutter.status 0f0e0d0c0b0a0908"
+        },
+        {
+            7, (int64_t)0x8090a0b0c0d0e0f0ULL,
+            "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so sysoff "
+            "/android/mnt/obb/a7iisilentshutter.status 8090a0b0c0d0e0f0"
+        },
+        {
+            8, (int64_t)0xdeadbeefcafef00dULL,
+            "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so shoff "
+            "/android/mnt/obb/a7iisilentshutter.status deadbeefcafef00d"
+        },
+        {
+            9, (int64_t)0x13579bdf2468ace0ULL,
+            "/android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so exit "
+            "/android/mnt/obb/a7iisilentshutter.status 13579bdf2468ace0"
         }
     };
 
@@ -78,7 +108,7 @@ static int test_main(int argc, char **argv, char **envp)
         handle, "Java_org_gianthard_a7iisilentshutter_NativeBridge_dispatch");
     if (!dispatch) return 3;
 
-    for (unsigned i = 0; i < 4u; ++i) {
+    for (unsigned i = 0; i < 10u; ++i) {
         mock_last_tag = 0;
         mock_last_cmd[0] = '\0';
         int rc = dispatch(0, 0, cases[i].op, cases[i].nonce);
@@ -98,7 +128,7 @@ static int test_main(int argc, char **argv, char **envp)
     /* Negative tests: invalid op codes & zero nonce must reject without calling OSAL */
     mock_last_tag = 0;
     if (dispatch(0, 0, -1, 1) != -22) return 60;
-    if (dispatch(0, 0, 4, 1) != -22) return 61;
+    if (dispatch(0, 0, 10, 1) != -22) return 61;
     if (dispatch(0, 0, 0, 0) != -22) return 62;
     if (mock_last_tag != 0) return 63;
 

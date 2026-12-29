@@ -1,5 +1,5 @@
 #!/bin/bash
-# Self-contained offline reproducible build & verification suite for Silent Shutter 1.0.
+# Self-contained offline reproducible build & verification suite for Silent Shutter 1.1-rc4.
 # Zero Gradle, zero NDK download, zero network, zero ADB or camera access.
 #
 # Usage:
@@ -27,6 +27,7 @@ WHEEZY_DEB="${A7II_WHEEZY_DEB:-$PARENT/external/toolchains/downloads/pincheck-wh
 ROOTFS_IMG="${A7II_ROOTFS_IMG:-$PARENT/external/firmware/extracted/a7ii-401-rootfs/image.bin}"
 ANDROID_IMG="${A7II_ANDROID_IMG:-$PARENT/external/firmware/extracted/a7ii-401-android-system/image.bin}"
 AV_CAM_BIN="${A7II_AV_CAM_BIN:-$PARENT/external/firmware/extracted/a7ii-401-files/av-cam.bin}"
+LIBOBJ_SO="${A7II_LIBOBJ_SO:-$PARENT/external/firmware/extracted/a7ii-401-files/libObj.so}"
 SIGN_DIR="${SILENTSHUTTER_SIGN_DIR:-$PARENT/external/silentshutter-signing}"
 
 TOOLS="$SDK/build-tools/36.0.0"
@@ -34,13 +35,14 @@ ANDROID_JAR="$SDK/platforms/android-36/android.jar"
 
 # 1. Verify pinned external SDK & firmware image boundaries
 (cd "$SDK" && sha256sum -c --quiet -) < sdk.sha256
-python3 -ISB - "$WHEEZY_DEB" "$ROOTFS_IMG" "$ANDROID_IMG" "$AV_CAM_BIN" <<'PY'
+python3 -ISB - "$WHEEZY_DEB" "$ROOTFS_IMG" "$ANDROID_IMG" "$AV_CAM_BIN" "$LIBOBJ_SO" <<'PY'
 import hashlib, pathlib, sys
 expected = [
     ("A7II_WHEEZY_DEB",  sys.argv[1], "52b2b47e331577f1751e21413f4021224458747ba667500196ba35445066e090"),
     ("A7II_ROOTFS_IMG",  sys.argv[2], "d928577f6c286946efc8f12c7c0cc07fabdfa2d7f9a82f476c9c93d08b7bff60"),
     ("A7II_ANDROID_IMG", sys.argv[3], "f562b3b5589edd110d553ff2db7dee6377115f672aae6b42bf85547f1c7f81f9"),
     ("A7II_AV_CAM_BIN",  sys.argv[4], "412658c5c3affe7bb6fe0e0002dee0724fb47237917c729f9051eccac26153a4"),
+    ("A7II_LIBOBJ_SO",   sys.argv[5], "76186e16acd2ae0e124f0e5f448120cceae1a1ce881551bc9ba150d776b1f380"),
 ]
 for env_name, p_str, digest in expected:
     p = pathlib.Path(p_str)
@@ -70,14 +72,15 @@ fi
 # 2. Generate deterministic 96x96 PNG icon, test .ARW verifier, & run Cortex-A9 QEMU firmware proof
 python3 -ISB scripts/gen_icon.py
 python3 -ISB scripts/verify_arw.py --self-test
-A7II_AV_CAM_BIN="$AV_CAM_BIN" python3 -ISB scripts/verify_firmware_qemu.py
+A7II_AV_CAM_BIN="$AV_CAM_BIN" A7II_LIBOBJ_SO="$LIBOBJ_SO" A7II_ROOTFS_IMG="$ROOTFS_IMG" \
+    python3 -ISB scripts/verify_firmware_qemu.py
 
 # 3. Extract temporary sysroots & generate firmware guard test slices in $WORK (never in Git)
-python3 -ISB - "$WORK" "$WHEEZY_DEB" "$ROOTFS_IMG" "$ANDROID_IMG" "$AV_CAM_BIN" <<'PY'
+python3 -ISB - "$WORK" "$WHEEZY_DEB" "$ROOTFS_IMG" "$ANDROID_IMG" "$AV_CAM_BIN" "$LIBOBJ_SO" <<'PY'
 import io, pathlib, subprocess, sys, tarfile
 
 work = pathlib.Path(sys.argv[1])
-deb, rootfs_img, android_img, av_path = map(pathlib.Path, sys.argv[2:6])
+deb, rootfs_img, android_img, av_path, obj_path = map(pathlib.Path, sys.argv[2:7])
 
 crt_dir = "usr/lib/arm-linux-gnueabi"
 ar_data = subprocess.check_output(["ar", "p", str(deb), "data.tar.gz"])
@@ -94,10 +97,11 @@ with tarfile.open(fileobj=io.BytesIO(ar_data)) as tf:
 av = av_path.read_bytes()
 BASE = 0x43541000
 slices = (
-    ("TEST_SC_ORIL_64", av[0:64]),
-    ("TEST_SC_BED8_64", av[0x4385BED0 - BASE : 0x4385BED0 - BASE + 64]),
-    ("TEST_SC_SEL_224", av[0x43856140 - BASE : 0x43856140 - BASE + 224]),
-    ("TEST_SC_TBL_16",  av[0x43C1C260 - BASE : 0x43C1C260 - BASE + 16]),
+    ("TEST_SC_ORIL_64",    av[0:64]),
+    ("TEST_SC_BED8_64",    av[0x4385BED0 - BASE : 0x4385BED0 - BASE + 64]),
+    ("TEST_SC_SEL_224",    av[0x43856140 - BASE : 0x43856140 - BASE + 224]),
+    ("TEST_SC_SYSSND_288", av[0x43852980 - BASE : 0x43852980 - BASE + 288]),
+    ("TEST_SC_TBL_16",     av[0x43C1C260 - BASE : 0x43C1C260 - BASE + 16]),
 )
 hdr_lines = ["/* Auto-generated in temporary build dir for test_silentctl.c */"]
 for cname, raw in slices:
@@ -143,8 +147,129 @@ for name in ("libc.so", "libdl.so"):
     (and_guest / "lib" / name).write_bytes((and_sys / name).read_bytes())
 PY
 
-# 4. Run host ASan + UBSan test suite on test_silentctl.c
+# 4. Run host ASan + UBSan test suite on test_silentctl.c (including real
+#    fork/pipe/execve/waitpid tests against mock bk.elf exit(255) & testcmd.elf exit(0))
+cat > "$WORK/mock_bk.c" <<'EOF'
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--simulate-sigabrt") == 0)
+        abort();
+
+    const char *sp = SILENT_TEST_STATE_PATH;
+    FILE *fp = fopen(sp, "rb");
+    if (!fp) return 255;
+    unsigned bk = 0, adf = 0, wcnt = 0, scnt = 0, tccnt = 0, lasttc = 0;
+    int fail_r = 0, fail_w = 0, fail_tc = 0, defer = 0;
+    if (fscanf(fp, "bk=%u adf=%u fail_r=%d fail_w=%d fail_tc=%d defer=%d wcnt=%u scnt=%u tccnt=%u lasttc=%u",
+               &bk, &adf, &fail_r, &fail_w, &fail_tc, &defer, &wcnt, &scnt, &tccnt, &lasttc) != 10) {
+        fclose(fp);
+        return 255;
+    }
+    fclose(fp);
+
+    if (argc == 2 && strcmp(argv[1], "s") == 0) {
+        ++scnt;
+        fp = fopen(sp, "wb");
+        assert(fp != NULL);
+        fprintf(fp, "bk=%u adf=%u fail_r=%d fail_w=%d fail_tc=%d defer=%d wcnt=%u scnt=%u tccnt=%u lasttc=%u\n",
+                bk, adf, fail_r, fail_w, fail_tc, defer, wcnt, scnt, tccnt, lasttc);
+        fclose(fp);
+        puts("done");
+        return 255; /* Exact Sony ILCE-7M2 4.01 bk.elf exit status! */
+    }
+    if (argc == 3 && strcmp(argv[1], "r") == 0 && strcmp(argv[2], "01070026") == 0) {
+        if (fail_r || (bk != 1u && bk != 2u)) {
+            printf("id:01070026 ID error\n");
+            return 255;
+        }
+        printf("id:01070026 size:4 data:\n%02X,00,00,00,\n", bk);
+        return 255; /* Exact Sony ILCE-7M2 4.01 bk.elf exit status! */
+    }
+    if (argc == 4 && strcmp(argv[1], "w") == 0 && strcmp(argv[2], "01070026") == 0) {
+        unsigned v = (unsigned)strtoul(argv[3], NULL, 16);
+        printf("id:01070026 size:4 data:%02X, 00, 00, 00, \n", v);
+        if (fail_w || (v != 1u && v != 2u)) {
+            puts("write error");
+            return 255;
+        }
+        bk = v;
+        ++wcnt;
+        fp = fopen(sp, "wb");
+        assert(fp != NULL);
+        fprintf(fp, "bk=%u adf=%u fail_r=%d fail_w=%d fail_tc=%d defer=%d wcnt=%u scnt=%u tccnt=%u lasttc=%u\n",
+                bk, adf, fail_r, fail_w, fail_tc, defer, wcnt, scnt, tccnt, lasttc);
+        fclose(fp);
+        return 255; /* Exact Sony ILCE-7M2 4.01 bk.elf exit status! */
+    }
+    puts("usage: bk command [command-option-and-arguments]");
+    return 255;
+}
+EOF
+
+cat > "$WORK/mock_testcmd.c" <<'EOF'
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv)
+{
+    if (argc != 7 || strcmp(argv[1], "--sync") != 0 ||
+        strcmp(argv[2], "0x83014b") != 0 || strcmp(argv[3], "0x12005004") != 0 ||
+        strcmp(argv[4], "1") != 0 || strcmp(argv[5], "0x103") != 0)
+        return 255;
+    unsigned v = (unsigned)strtoul(argv[6], NULL, 10);
+    if (v != 1u && v != 2u)
+        return 255;
+
+    const char *sp = SILENT_TEST_STATE_PATH;
+    FILE *fp = fopen(sp, "rb");
+    if (!fp) return 255;
+    unsigned bk = 0, adf = 0, wcnt = 0, scnt = 0, tccnt = 0, lasttc = 0;
+    int fail_r = 0, fail_w = 0, fail_tc = 0, defer = 0;
+    if (fscanf(fp, "bk=%u adf=%u fail_r=%d fail_w=%d fail_tc=%d defer=%d wcnt=%u scnt=%u tccnt=%u lasttc=%u",
+               &bk, &adf, &fail_r, &fail_w, &fail_tc, &defer, &wcnt, &scnt, &tccnt, &lasttc) != 10) {
+        fclose(fp);
+        return 255;
+    }
+    fclose(fp);
+    if (fail_tc)
+        return 255;
+    ++tccnt;
+    lasttc = v;
+    if (v == 2u) {
+        adf = 0u;
+        bk = 2u;
+    } else if (!defer) {
+        adf = 1u;
+        bk = 1u;
+    }
+
+    fp = fopen(sp, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "bk=%u adf=%u fail_r=%d fail_w=%d fail_tc=%d defer=%d wcnt=%u scnt=%u tccnt=%u lasttc=%u\n",
+            bk, adf, fail_r, fail_w, fail_tc, defer, wcnt, scnt, tccnt, lasttc);
+    fclose(fp);
+    return 0; /* Exact Sony ILCE-7M2 4.01 testcmd.elf success exit status! */
+}
+EOF
+
+clang -std=c11 -Wall -Wextra -Werror -O1 \
+    -DSILENT_TEST_STATE_PATH="\"$WORK/subproc_state.txt\"" \
+    "$WORK/mock_bk.c" -o "$WORK/mock_bk"
+clang -std=c11 -Wall -Wextra -Werror -O1 \
+    -DSILENT_TEST_STATE_PATH="\"$WORK/subproc_state.txt\"" \
+    "$WORK/mock_testcmd.c" -o "$WORK/mock_testcmd"
+
 clang -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+    -DSILENT_TEST_STATE_PATH="\"$WORK/subproc_state.txt\"" \
+    -DSILENT_BK_ELF_PATH="\"$WORK/mock_bk\"" \
+    -DSILENT_TESTCMD_ELF_PATH="\"$WORK/mock_testcmd\"" \
     -I"$WORK/test_include" -Inative tests/test_silentctl.c -o "$WORK/host_test_silentctl"
 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
     "$WORK/host_test_silentctl"
@@ -159,7 +284,8 @@ build_linux_ctl() {
         -fPIC -ffunction-sections -fstack-protector-strong
         -ffile-prefix-map="$PWD"=.)
 
-    clang "${cflags[@]}" -I"$WORK/test_include" -Inative -c tests/test_silentctl.c -o "$outdir/test_silentctl.o"
+    clang "${cflags[@]}" -DSILENT_MOCK_SUBPROCS=1 -I"$WORK/test_include" -Inative \
+        -c tests/test_silentctl.c -o "$outdir/test_silentctl.o"
     ld.lld -m armelf_linux_eabi --gc-sections --fatal-warnings -z defs \
         --no-allow-shlib-undefined -z noexecstack -z now -z relro \
         --hash-style=both -z max-page-size=4096 --dynamic-linker=//lib/ld-linux.so.3 \
@@ -319,7 +445,7 @@ SIGN=("$JDK/bin/java" -jar "$TOOLS/lib/apksigner.jar")
     "$WORK/SilentShutter.apk" > "$WORK/certs.txt"
 "$TOOLS/zipalign" -c 4 "$WORK/SilentShutter.apk"
 "$TOOLS/aapt" dump badging "$WORK/SilentShutter.apk" > "$WORK/badging.txt"
-grep -Fq "package: name='org.gianthard.a7iisilentshutter' versionCode='1' versionName='1.0'" "$WORK/badging.txt"
+grep -Fq "package: name='org.gianthard.a7iisilentshutter' versionCode='5' versionName='1.1-rc4'" "$WORK/badging.txt"
 grep -Fq "launchable-activity: name='org.gianthard.a7iisilentshutter.MainActivity'" "$WORK/badging.txt"
 if grep -Eq '^uses-permission' "$WORK/badging.txt"; then
     echo "ERROR: APK unexpectedly declares Android permissions!" >&2

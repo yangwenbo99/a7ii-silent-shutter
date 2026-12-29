@@ -3,11 +3,12 @@
 /* Minimal freestanding Android API 16 ARMv7 JNI bridge to Sony bootin.elf
  * (OSAL queue 0x0094020A, command tag 0x00940005).
  *
- * Security & buffer properties (verified against ILCE-7M2 4.01 /bin/bootin.elf
+ * Security & buffer properties (verified against ILCE-7M2 4.01 /usr/bin/bootin.elf
  * disassembly at 0x9b78..0x9c56):
  *   - Never accepts arbitrary command strings from Java.
- *   - Whitelists op in {0="status", 1="off", 2="on12", 3="on14"} and formats
- *     a 64-bit non-zero nonce strictly as 16 lowercase hex digits [0-9a-f].
+ *   - Whitelists op in {0="status", 1="off", 2="on12", 3="on14", 4="on12s",
+ *     5="on14s", 6="syson", 7="sysoff", 8="shoff", 9="exit"} and formats a
+ *     64-bit non-zero nonce strictly as 16 lowercase hex digits [0-9a-f].
  *   - Emits a fixed 132..135-byte command (< 255-byte bootin.elf stack limit):
  *       /android/data/lib/org.gianthard.a7iisilentshutter/lib/libsilentctl.so <op> /android/mnt/obb/a7iisilentshutter.status <16-hex-nonce>
  */
@@ -55,6 +56,12 @@ jint silentjni_dispatch_raw(jint op, jlong nonce)
         case 1: op_str = "off";    break;
         case 2: op_str = "on12";   break;
         case 3: op_str = "on14";   break;
+        case 4: op_str = "on12s";  break;
+        case 5: op_str = "on14s";  break;
+        case 6: op_str = "syson";  break;
+        case 7: op_str = "sysoff"; break;
+        case 8: op_str = "shoff";  break;
+        case 9: op_str = "exit";   break;
         default: return -22; /* -EINVAL */
     }
     if (nonce == 0)

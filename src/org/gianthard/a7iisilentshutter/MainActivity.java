@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class MainActivity extends Activity {
     private static final File STATUS_FILE = new File("/mnt/obb/a7iisilentshutter.status");
-    private static final long POLL_TIMEOUT_MS = 3000L;
+    private static final long POLL_TIMEOUT_MS = 3500L;
     private static final long POLL_STEP_MS = 25L;
 
     /* Sony ScalarInput scanCodes not mapped to standard Android keyCodes in Generic.kl */
@@ -40,10 +40,12 @@ public final class MainActivity extends Activity {
     private static final int SCANCODE_DELETE    = 595;
 
     private final Controller controller = new Controller();
+    private final Object ipcLock = new Object();
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final AtomicLong nonceSeq = new AtomicLong(1L);
     private Panel panel;
     private volatile boolean resumed;
+    private volatile boolean jniReady;
     private volatile int generation;
     private boolean pendingStatusOnIdle;
 
@@ -57,16 +59,26 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        resumed = true;
+        synchronized (ipcLock) {
+            resumed = true;
+        }
         panel.invalidate();
         executeAsync(Controller.OP_STATUS);
     }
 
     @Override
     protected void onPause() {
-        resumed = false;
-        pendingStatusOnIdle = false;
-        generation++;
+        synchronized (ipcLock) {
+            resumed = false;
+            pendingStatusOnIdle = false;
+            generation++;
+            if (jniReady) {
+                try {
+                    NativeBridge.dispatch(Controller.OP_APP_EXIT, nextNonce());
+                } catch (LinkageError | SecurityException ignored) {
+                }
+            }
+        }
         super.onPause();
     }
 
@@ -125,22 +137,31 @@ public final class MainActivity extends Activity {
                 if (preflightErr == null) {
                     try {
                         NativeBridge.ensureLoaded();
+                        jniReady = true;
                         long nonce = nextNonce();
                         String expectedNonce = Controller.formatNonce(nonce);
-                        int rc = NativeBridge.dispatch(op, nonce);
-                        if (rc != 0) {
-                            preflightErr = "OSAL bootin dispatch failed (rc=" + rc + ")";
-                        } else {
-                            long deadline = SystemClock.elapsedRealtime() + POLL_TIMEOUT_MS;
-                            while (SystemClock.elapsedRealtime() < deadline) {
-                                String content = readSmallAscii(STATUS_FILE);
-                                reply = Controller.parseIfMatchingNonce(content, op, expectedNonce);
-                                if (reply != null) break;
-                                try {
-                                    Thread.sleep(POLL_STEP_MS);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    break;
+                        int rc;
+                        boolean cancelled;
+                        synchronized (ipcLock) {
+                            cancelled = (!resumed || generation != token);
+                            rc = cancelled ? 0 : NativeBridge.dispatch(op, nonce);
+                        }
+                        if (!cancelled) {
+                            if (rc != 0) {
+                                preflightErr = "OSAL bootin dispatch failed (rc=" + rc + ")";
+                            } else {
+                                long deadline = SystemClock.elapsedRealtime() + POLL_TIMEOUT_MS;
+                                while (SystemClock.elapsedRealtime() < deadline) {
+                                    if (!resumed || generation != token) break;
+                                    String content = readSmallAscii(STATUS_FILE);
+                                    reply = Controller.parseIfMatchingNonce(content, op, expectedNonce);
+                                    if (reply != null) break;
+                                    try {
+                                        Thread.sleep(POLL_STEP_MS);
+                                    } catch (InterruptedException ie) {
+                                        Thread.currentThread().interrupt();
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -257,46 +278,60 @@ public final class MainActivity extends Activity {
         @Override
         protected void onDraw(Canvas c) {
             c.drawColor(BG);
-            float scale = Math.min(getWidth() / 640f, getHeight() / 420f);
+            float scale = Math.min(getWidth() / 640f, getHeight() / 432f);
             c.translate((getWidth() - 640f * scale) * 0.5f,
-                        (getHeight() - 420f * scale) * 0.5f);
+                        (getHeight() - 432f * scale) * 0.5f);
             c.scale(scale, scale);
 
             /* Top Title & Live RAM Status Pill */
-            drawText(c, "Silent Shutter  1.0", 18f, 36f, 27f, WHITE, Paint.Align.LEFT, true);
+            drawText(c, "Silent Shutter  1.1-rc4", 18f, 32f, 24f, WHITE, Paint.Align.LEFT, true);
 
             int badgeColor = controller.hasError() ? RED
-                : (controller.ramState() == Controller.STATE_SILENT14) ? GOLD
-                : (controller.ramState() == Controller.STATE_SILENT12) ? GREEN
+                : controller.is14BitActiveInRam() ? GOLD
+                : controller.isSilentActive() ? GREEN
                 : SUBTLE;
-            drawText(c, controller.ramBadge(), 622f, 35f, 20f, badgeColor, Paint.Align.RIGHT, true);
+            drawText(c, controller.ramBadge(), 622f, 32f, 19f, badgeColor, Paint.Align.RIGHT, true);
 
             /* Divider */
             paint.setColor(0xff262c38);
-            c.drawRect(16f, 48f, 624f, 50f, paint);
+            c.drawRect(16f, 43f, 624f, 45f, paint);
 
-            /* Two Toggle Rows */
+            /* Four Toggle Rows */
             drawToggleRow(
-                c, 0, 68f,
+                c, 0, 52f,
                 "1. Silent Shutter",
-                "Electronic shutter (ShutterType=2) • Zero curtain wear • Volatile RAM",
+                "Electronic shutter • Zero curtain wear • RAM only",
                 controller.silentValueText(),
                 controller.isSilentActive()
             );
             drawToggleRow(
-                c, 1, 180f,
+                c, 1, 119f,
                 "2. 14-Bit RAW",
-                "Single-Shot Uncompressed .ARW -> 14-bit (Burst / Compressed -> 12-bit)",
+                "Single Uncompressed .ARW (Burst/Compressed: 12-bit)",
                 controller.bit14ValueText(),
                 controller.is14BitActiveInRam()
             );
+            drawToggleRow(
+                c, 2, 186f,
+                "3. Shutter Sound",
+                "Capture confirmation beep (needs System Sound: ON)",
+                controller.soundValueText(),
+                controller.isSoundActiveInRam()
+            );
+            drawToggleRow(
+                c, 3, 253f,
+                "4. System Sound",
+                "Camera Audio signals (AF & shutter beeps • Setup menu)",
+                controller.sysSoundValueText(),
+                controller.isSysSoundOn()
+            );
 
-            /* Info / Limitations Note Box */
-            rect.set(16f, 292f, 624f, 336f);
+            /* Info / Telemetry Box */
+            rect.set(16f, 322f, 624f, 356f);
             paint.setColor(0xff161a22);
             c.drawRoundRect(rect, 8f, 8f, paint);
-            drawText(c, controller.telemetry(), 28f, 319f, 17.5f, SUBTLE, Paint.Align.LEFT, false);
-            drawText(c, "ILCE-7M2 4.01", 612f, 319f, 17.5f, 0xff6e7887, Paint.Align.RIGHT, false);
+            drawText(c, controller.telemetry(), 26f, 344f, 14.5f, SUBTLE, Paint.Align.LEFT, false);
+            drawText(c, "ILCE-7M2 4.01", 614f, 344f, 14.5f, 0xff6e7887, Paint.Align.RIGHT, false);
 
             /* Live Action / Error Status Line */
             String statusLine = busy.get()
@@ -304,36 +339,36 @@ public final class MainActivity extends Activity {
                 : controller.message();
             int statusColor = controller.hasError() ? RED
                 : busy.get() ? CARD_FOCUS : WHITE;
-            drawText(c, statusLine, 18f, 369f, 20.5f, statusColor, Paint.Align.LEFT, false);
+            drawText(c, statusLine, 18f, 384f, 18.5f, statusColor, Paint.Align.LEFT, false);
 
             /* Physical Key Footer */
             String footer = busy.get()
                 ? "Please wait..."
                 : "Up/Down: select   OK/Left/Right: toggle   Trash: stock   Shutter/MENU: exit";
-            drawText(c, footer, 18f, 403f, 17.5f, SUBTLE, Paint.Align.LEFT, false);
+            drawText(c, footer, 18f, 416f, 16.5f, SUBTLE, Paint.Align.LEFT, false);
         }
 
         private void drawToggleRow(Canvas c, int idx, float top, String title,
                                    String subtitle, String valText, boolean activePill) {
             boolean focused = (controller.row() == idx) && !busy.get();
-            rect.set(16f, top, 624f, top + 96f);
+            rect.set(16f, top, 624f, top + 60f);
             paint.setColor(focused ? CARD_FOCUS : CARD_IDLE);
-            c.drawRoundRect(rect, 10f, 10f, paint);
+            c.drawRoundRect(rect, 9f, 9f, paint);
 
             int fgTitle = focused ? INK : WHITE;
             int fgSub   = focused ? 0xff2a2115 : SUBTLE;
-            drawText(c, title, 32f, top + 40f, 25f, fgTitle, Paint.Align.LEFT, true);
-            drawText(c, subtitle, 32f, top + 73f, 16.5f, fgSub, Paint.Align.LEFT, false);
+            drawText(c, title, 30f, top + 25f, 20.5f, fgTitle, Paint.Align.LEFT, true);
+            drawText(c, subtitle, 30f, top + 48f, 14f, fgSub, Paint.Align.LEFT, false);
 
             /* State Pill on Right */
-            rect.set(444f, top + 16f, 608f, top + 60f);
+            rect.set(448f, top + 11f, 610f, top + 49f);
             paint.setColor(focused ? INK : (activePill ? 0xff1e3a2f : 0xff282f3d));
             c.drawRoundRect(rect, 8f, 8f, paint);
 
             int pillText = focused
                 ? (activePill ? GREEN : WHITE)
                 : (activePill ? GREEN : 0xffcfd6e0);
-            drawText(c, valText, 526f, top + 46f, 21f, pillText, Paint.Align.CENTER, true);
+            drawText(c, valText, 529f, top + 36.5f, 18.5f, pillText, Paint.Align.CENTER, true);
         }
     }
 }

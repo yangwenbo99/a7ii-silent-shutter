@@ -1,10 +1,12 @@
 # Sony A7 II (`ILCE-7M2` `4.01`) Silent Shutter
 
+Enabling true 14-bit electronic shutter on Sony A7 II (`ILCE-7M2`) firmware `4.01`.
+
 Standalone on-camera Sony PlayMemories Camera Apps (PMCA) Android toggle app (`org.gianthard.a7iisilentshutter`) for **Sony Alpha A7 II (`ILCE-7M2`) firmware `4.01`**, enabling true shutterless electronic still capture (`6000 × 4000` Full-Frame / `3936 × 2624` APS-C) directly from the camera's `Application List` — with no computer, Wi-Fi, or Telnet required while shooting.
 
 > **Compatibility & Safety Notice:**
 > - **Supported hardware:** Sony Alpha A7 II (**`ILCE-7M2`**) running **firmware `4.01` ONLY**. Both the Android preflight check and the native patcher verify cryptographic SHA-256 firmware signatures before touching memory and refuse to run on any other camera or firmware version.
-> - **Zero NVRAM / flash modification at runtime:** All runtime changes patch at most `10` bytes in volatile `av-cam.bin` DRAM (`.text` / `.rodata`). Persistent `Backup.bin` (`0x00030072`), calibration data, and flash partitions are never written during operation — powering the camera off or removing the battery for `10 seconds` unconditionally restores 100% stock firmware.
+> - **Volatile RAM shutter patching:** Toggles `1. Silent Shutter`, `2. 14-Bit RAW`, and `3. Shutter Sound` patch at most `16` bytes (`7` sites) strictly in volatile `av-cam.bin` DRAM (`.text` / `.rodata`). Hidden shutter `Backup.bin` flags (`0x00030072`), system-sound volume IDs (`0x002b0022..0x002b0038`), calibration data, and flash partitions are never written — powering the camera off or removing the battery for `10 seconds` unconditionally restores 100% stock shutter firmware. (`4. System Sound` is a convenience shortcut for Sony's standard **`MENU -> Setup -> Audio signals`** preference `0x01070026`, keeping Sony's menu in sync.)
 > - **Zero copyrighted Sony code:** This repository contains no Sony firmware or library binaries. Unofficial software; use at your own risk.
 
 For full firmware disassembly addresses, IPC architecture, and why this implementation avoids the community a6000 overexposure bug, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
@@ -14,12 +16,19 @@ For full firmware disassembly addresses, IPC architecture, and why this implemen
 ## Features & Toggles
 
 1. **`1. Silent Shutter` (`OFF` / `ON`)**
-   - **`OFF` (`RAM: STOCK`):** Restores all 4 firmware DRAM sites to 100% stock bytes (normal Mechanical / EFCS shutter).
-   - **`ON` (`RAM: SILENT 12-BIT` or `SILENT 14-BIT`):** Routes `SelectShutterType` (`0x4385bed8`) to Sony's native `ShutterType = 2` (Silent Electronic Shutter) with zero mechanical curtain actuation (`mech_curtain_mode = 0`) and linear electronic rolling-shutter exposure (`0x43896b14`).
+   - **`OFF` (`RAM: STOCK`):** Restores all 7 firmware DRAM sites to 100% stock bytes (normal Mechanical / EFCS shutter).
+   - **`ON` (`RAM: SILENT 12-BIT` / `SILENT 14-BIT`):** Routes `SelectShutterType` (`0x4385bed8`) to Sony's native `ShutterType = 2` (Silent Electronic Shutter) with zero mechanical curtain actuation (`mech_curtain_mode = 0`) and linear electronic rolling-shutter exposure (`0x43896b14`).
 2. **`2. 14-Bit RAW` (`OFF (12-bit)` / `ON (14-bit)`)**
    - **`OFF (12-bit)`:** Uses Sony's default `Liro` Silent Shooting 12-bit sensor readout (`ID 0x0b` Full-Frame / `0x35` APS-C, `BitsPerSample = 12`).
    - **`ON (14-bit)`:** Patches the 2-byte Silent Shooting 12-bit policy branch at `VA 0x43856152` (`0xd025 -> 0xbf00` `nop`), unlocking **14-bit `IMX157E` ADC readout (`ID 0x37` Full-Frame / `0x38` APS-C, `BitsPerSample = 14`)** when shooting **Single-Shot Uncompressed `.ARW`** while preserving Sony's automatic 12-bit fallback for Continuous Shooting and Compressed RAW.
-   - Can be toggled live while `Silent Shutter` is `ON`, or pre-selected (`ON (ready)`) before turning `Silent Shutter` `ON`. Turning `Silent Shutter` `OFF` always restores **all 4 RAM sites** to 100% stock.
+   - Can be toggled live while `Silent Shutter` is `ON`, or pre-selected (`ON (ready)`) before turning `Silent Shutter` `ON`.
+3. **`3. Shutter Sound` (`OFF (muted)` / `ON (sound)`)**
+   - **`OFF (muted)`:** Patches `Stage_Raw::SendMsgSysSndPre` (`VA 0x438529cc`) and `Stage_Raw::SendMsgSysSndPost` (`VA 0x43852a4a`) to `movs r3, #0` (`0x2300`, keeping `VA 0x43852a76` at stock `0x2003`), suppressing electronic shutter beeps completely across **both** Single Shooting and Continuous Shooting.
+   - **`ON (sound)`:** Sets `SendMsgSysSndPost` (`VA 0x43852a4a`) to `movs r3, #2` (`0x2302`) and patches its `Pin4` sound ID (`VA 0x43852a76`) from `0x2003` (`BEEP_ID_KASHA = 3`, which has default volume `0` in A7 II `Backup.bin`) to `0x2004` (`BEEP_ID_FORCUSLOCK = 4`, `/usr/share/avsystemsound/Dslr_Emnt_FocusLock.bin`, pre-pinned in `ObjSystemSound` RAM at stock volume `6`), playing an audible capture confirmation beep through the camera speaker on every captured frame while keeping zero mechanical curtain wear and zero `Backup.bin` writes.
+   - **Camera menu note:** Sony's system **`Audio signals`** must be **`On`** for the speaker to play the capture confirmation sound — you can toggle it directly in Row 4 (`4. System Sound`) without leaving the app. Can be toggled live or pre-selected (`ON (ready)`); turning `Silent Shutter` `OFF` or pressing `Trash` restores all 7 `av-cam.bin` shutter sites to 100% stock RAM while preserving your `Audio signals` menu setting.
+4. **`4. System Sound` (`OFF` / `ON`)**
+   - Direct shortcut for Sony's built-in **`MENU -> Setup (⚙️) -> Audio signals`** setting (`AF` confirmation beep & `3. Shutter Sound` speaker output).
+   - Calls Sony's native setting utilities (`/usr/bin/bk.elf` on `Backup.bin` ID `0x01070026`, `1 = On` / `2 = Off`, plus `/usr/bin/testcmd.elf --sync 0x83014b 0x12005004 1 0x103 <1|2>` on `ModelBeep`) with zero RAM patching of `libObj.so`. Because Sony's `ScalarDaemon` (`CameraSettingInheritance::restoreSettingValue`) restores its launch-time `Audio signals` snapshot when exiting any PMCA Android app (`SwitchA2D`), `Silent Shutter` automatically re-applies your chosen `On` or `Off` setting and flushes `Backup.bin` (`bk.elf s`) as soon as you exit into shooting mode — keeping Sony's `Setup -> Audio signals` menu in sync with immediate effect in both directions (no reboot needed).
 
 ### Does 14-Bit Improve Image Quality Over 12-Bit?
 
